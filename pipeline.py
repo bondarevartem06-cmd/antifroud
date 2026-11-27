@@ -77,12 +77,15 @@ def cmd_score(a):
     import batch_scoring  # тяжёлые импорты (lightgbm и др.) только здесь
 
     df = pd.read_pickle(a.inp)
-    mv = batch_scoring.model_version(MODEL_PATH)
-    art = batch_scoring.load_artifact(MODEL_PATH)
+    import model_registry  # модель берётся из реестра MLflow по псевдониму champion (запасной вариант: файл)
+    art, info = model_registry.load_champion()
+    mv = info["label"]
     threshold = float(a.threshold) if a.threshold not in (None, "") else float(art["threshold"])
     scored = batch_scoring.score_frame(df, art)
     scored["is_fraud_pred"] = scored["fraud_score"] >= threshold
     pd.to_pickle({"scored": scored, "model_version": mv, "threshold": threshold}, a.out)
+    with open(os.path.join(os.path.dirname(a.out), "model.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f)
     print(f"[score] модель {mv}, порог {threshold:.4f}: оценено {len(scored):,} операций, "
           f"заблокировано {int(scored['is_fraud_pred'].sum()):,}")
 
@@ -117,8 +120,12 @@ def cmd_load(a):
 
 def cmd_financials(a):
     """Финансовые показатели SQL-запросами; создание отчёта (стадия metrics)."""
-    import batch_scoring  # только model_version; без загрузки модели
-    mv = batch_scoring.model_version(MODEL_PATH)
+    mp = os.path.join(a.workdir, "model.json")  # версию записала задача score_holdout: отчёт относится к ней, даже если champion сменился
+    if os.path.exists(mp):
+        mv = json.load(open(mp, encoding="utf-8"))["label"]
+    else:
+        import batch_scoring
+        mv = batch_scoring.model_version(MODEL_PATH)
     params = _assumptions_from_args(a)
     metrics = finance.compute_metrics(mv, params)
 

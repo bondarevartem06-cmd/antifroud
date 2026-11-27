@@ -12,76 +12,107 @@ x-db-env: &db-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
   POSTGRES_DB: ${POSTGRES_DB:-antifraud}
 
+# Реестр моделей и языковые модели
+x-ai-env: &ai-env
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  OLLAMA_URL: http://ollama:11434
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+  OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+  EMBED_BACKEND: ollama
+
 services:
-  db:                            # PostgreSQL, данные в именованном томе pgdata
-    image: postgres:16-alpine
+  db:                            # PostgreSQL 16 с расширением pgvector; данные в именованном томе pgdata_vec
+    image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-antifraud}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-antifraud}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata_vec:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 12
 
-  migrate:                       # разовый контейнер: применяет миграции Alembic и завершается
+  migrate:                       # разовый контейнер: миграции Alembic (включая расширение vector) и завершение
     <<: *app
     command: alembic upgrade head
     environment: *db-env
     volumes:
-      - ./alembic:/app/alembic   # новые миграции, созданные в контейнере, остаются на вашем компьютере
+      - ./alembic:/app/alembic
     depends_on:
       db: { condition: service_healthy }
     restart: "no"
+
+  mlflow:                        # эксперименты и реестр моделей; метаданные в PostgreSQL (база mlflow), артефакты в томе
+    build:
+      context: .
+      target: mlflow
+    image: antifraud-mlflow:latest
+    restart: unless-stopped
+    environment:
+      <<: *db-env
+      # сервер доступен только внутри сети compose и с этого компьютера; без этого MLflow 3.x отвечает 403 на обращения по имени mlflow
+      MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE: "true"
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    ports: ["127.0.0.1:5000:5000"]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:5000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   adminer:                       # веб-интерфейс для просмотра базы: http://localhost:8080
     image: adminer:4
     restart: unless-stopped
     environment:
       ADMINER_DEFAULT_SERVER: db
-    ports: ["127.0.0.1:8080:8080"]   # только с этого компьютера
+    ports: ["127.0.0.1:8080:8080"]
     depends_on:
       db: { condition: service_healthy }
 
-  ollama:                        # компактная языковая модель для резюме; при первом запуске скачивает модель
+  ollama:                        # qwen для текстов и nomic-embed-text для векторов; при первом запуске скачивает обе модели
     image: ollama/ollama:latest
     restart: unless-stopped
     environment:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         ollama serve &
         until ollama list >/dev/null 2>&1; do sleep 1; done
         ollama pull "$$OLLAMA_MODEL"
+        ollama pull "$$OLLAMA_EMBED_MODEL"
         wait
     volumes:
       - ollama_data:/root/.ollama
-    healthcheck:                 # healthy только после того, как модель скачана
-      test: ["CMD-SHELL", "ollama list | grep -q \"$$OLLAMA_MODEL\""]
+    healthcheck:                 # healthy только после скачивания обеих моделей
+      test: ["CMD-SHELL", "ollama list | grep -q \"$$OLLAMA_MODEL\" && ollama list | grep -q \"$$OLLAMA_EMBED_MODEL\""]
       interval: 15s
       timeout: 10s
       retries: 120
       start_period: 60s
 
-  airflow:                       # оркестратор: scheduler + webserver в одном контейнере; интерфейс http://localhost:8081
+  airflow:                       # оркестратор: scheduler + webserver; интерфейс http://localhost:8081
     build:
       context: .
       target: airflow
     image: antifraud-airflow:latest
     restart: unless-stopped
     environment:
-      <<: *db-env
+      <<: [*db-env, *ai-env]
       AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
       AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
-      MODEL_PATH: /app/artifacts/model.joblib
-      OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
-      REPORT_ALLOW_TEMPLATE_FALLBACK: "1"   # 0 = без шаблонного резюме: DAG падает, если LLM не прошла проверку
+      MODEL_PATH: /app/artifacts/model.joblib   # запасной файл; основной источник модели: реестр MLflow
+      ALLOW_FILE_FALLBACK: "1"
+      REPORT_ALLOW_TEMPLATE_FALLBACK: "1"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./artifacts:/app/artifacts:ro
@@ -90,6 +121,7 @@ services:
     depends_on:
       db: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+      mlflow: { condition: service_healthy }
       ollama: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/health')"]
@@ -108,7 +140,51 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
 
-  train:                         # разово: обучение модели
+  docs-indexer:                  # разово и после правок docs/: индексация базы знаний в pgvector
+    <<: *app
+    profiles: ["tools"]
+    command: python index_docs.py --docs docs
+    environment:
+      <<: [*db-env, *ai-env]
+    volumes:
+      - ./docs:/app/docs:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      ollama: { condition: service_healthy }
+
+  registry-tool:                 # управление реестром: list / status / promote / rollback / demo-rollback
+    <<: *app
+    profiles: ["tools"]
+    entrypoint: ["python", "registry_tool.py"]
+    command: ["list"]
+    environment:
+      <<: *ai-env
+      API_URL: http://api:8000
+    depends_on:
+      mlflow: { condition: service_healthy }
+
+  eval-assistant:                # оценка ассистента на 20 тестовых вопросах
+    <<: *app
+    profiles: ["tools"]
+    command: python eval_assistant.py --api http://api:8000 --answer-mode template
+    volumes:
+      - ./eval:/app/eval
+    depends_on:
+      api: { condition: service_healthy }
+
+  train:                         # разово: обучение с трекингом в MLflow (несколько запусков) и регистрация моделей
+    <<: *app
+    profiles: ["train"]
+    command: python train_mlflow.py --train data/fraudTrain.csv --out artifacts
+    environment:
+      <<: *ai-env
+    volumes:
+      - ./data:/app/data:ro
+      - ./artifacts:/app/artifacts
+    depends_on:
+      mlflow: { condition: service_healthy }
+
+  train-file:                    # прежний вариант обучения без MLflow (запасной файл artifacts/model.joblib)
     <<: *app
     profiles: ["train"]
     command: python train_final.py --train data/fraudTrain.csv --out artifacts
@@ -130,19 +206,27 @@ services:
   api:
     <<: *app
     command: uvicorn main:app --host 0.0.0.0 --port 8000
-    environment: *db-env
+    environment:
+      <<: [*db-env, *ai-env]
+      MODEL_POLL_SECONDS: "30"        # как часто проверять псевдоним champion (откат подхватывается без перезапуска)
+      ALLOW_FILE_FALLBACK: "1"
+      MODEL_PATH: /app/artifacts/model.joblib
+      DOCS_DIR: /app/docs
     volumes:
       - ./artifacts:/app/artifacts:ro
+      - ./docs:/app/docs:ro
     ports: ["8000:8000"]
     depends_on:
       db: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+      mlflow: { condition: service_healthy }
+      ollama: { condition: service_started }
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 60s          # время на загрузку модели
+      start_period: 90s
 
   frontend:
     <<: *app
@@ -169,6 +253,7 @@ services:
     depends_on: { api: { condition: service_healthy } }
 
 volumes:
-  pgdata:
+  pgdata_vec:
+  mlflow_artifacts:
   ollama_data:
   airflow_logs:

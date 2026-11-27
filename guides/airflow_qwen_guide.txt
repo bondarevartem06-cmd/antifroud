@@ -1,0 +1,346 @@
+﻿ГАЙД: КАК СМОТРЕТЬ И РАБОТАТЬ С DAG В AIRFLOW И С МОДЕЛЬЮ QWEN (OLLAMA)
+=====================================================================
+Все команды выполняются в PowerShell, в папке проекта:
+
+    cd C:\antifroud
+
+Docker Desktop должен быть запущен. Строки, начинающиеся с #, это пояснения, их вводить не нужно.
+Названия вкладок указаны для Airflow 2.10.5; в вашей версии они могут слегка отличаться.
+
+
+---------------------------------------------------------------------
+0. КРАТКО: ТИПОВОЙ СЦЕНАРИЙ ЗА 5 МИНУТ
+---------------------------------------------------------------------
+1. docker compose up -d                          # поднять всё (ollama: ждать статус healthy)
+2. http://localhost:8081                         # Airflow, логин admin, пароль из .env (AIRFLOW_ADMIN_PASSWORD)
+3. DAGs -> antifraud_prescoring_report -> включить тумблер слева (снять паузу)
+4. Кнопка ▶ справа -> Trigger DAG w/ config -> при необходимости поменять параметры -> Trigger
+5. Открыть DAG -> вкладка Grid: следить за квадратами задач (зелёный = успех)
+6. Клик по квадрату задачи -> Logs: читать журнал
+7. Когда все задачи зелёные: отчёт на http://localhost:8502 (внизу страницы)
+   или http://localhost:8000/reports/latest
+
+
+---------------------------------------------------------------------
+1. АДРЕСА И ВХОД
+---------------------------------------------------------------------
+http://localhost:8081                 Airflow (логин admin, пароль: Select-String -Path .env -Pattern "AIRFLOW_ADMIN")
+http://localhost:8502                 панель мониторинга, внизу "Бизнес-отчёт по результатам прескоринга"
+http://localhost:8000/reports/latest  последний проверенный отчёт (JSON)
+http://localhost:8000/docs            Swagger API
+http://localhost:8080                 Adminer (просмотр базы)
+# Ollama наружу не открыта: доступна только контейнерам и командам docker compose exec ollama ...
+
+# Если Airflow показывает "Internal Server Error" (сессия в браузере указывает на удалённого пользователя):
+docker compose exec db psql -U antifraud -d airflow -c "TRUNCATE session"
+# затем обновить страницу (Ctrl+F5) и войти заново; можно также открыть http://127.0.0.1:8081
+
+
+---------------------------------------------------------------------
+2. ЧТО ДЕЛАЕТ DAG antifraud_prescoring_report (порядок задач)
+---------------------------------------------------------------------
+Задача             Что делает                                                   Типичное время (555 719 операций)
+-----------------  -----------------------------------------------------------  ---------------------------------
+extract_holdout    читает отложенную выборку из PostgreSQL во временный файл     ~10 с
+score_holdout      скоринг моделью model.joblib (самая тяжёлая по памяти)        1-3 мин
+load_results       запись в таблицу prescoring_results (UPSERT, без дубликатов)  ~30 с
+calc_financials    финансовые показатели SQL-запросами, создание отчёта          ~10 с
+wait_for_llm       ждёт, пока Ollama запущена и модель qwen скачана              сразу (при первом запуске до 45 мин)
+generate_summary   qwen пишет резюме, каждый вариант проверяется (до 3 попыток)  1-5 мин
+validate_report    итоговая проверка: тождества, пересчёт, числа в тексте        ~15 с
+cleanup            удаляет временные файлы (выполняется всегда)                  сразу
+report_published   метка успеха: зелёная только если отчёт проверен и опубликован  сразу
+
+Статусы отчёта в базе: metrics -> drafted -> verified (опубликован) | rejected (проверка не пройдена).
+В /reports/latest и на панель попадает только verified.
+
+Если ЛЮБАЯ задача упала, весь запуск получает статус failed (report_published станет оранжевой upstream_failed).
+
+Цвета квадратов:
+  зелёный = success            ярко-зелёный = running           серый = queued / scheduled
+  красный = failed             жёлтый = up_for_retry (будет повтор)   оранжевый = upstream_failed (упала задача выше)
+  розовый = skipped            белый/пустой = ещё не запускалась
+
+
+---------------------------------------------------------------------
+3. ПАРАМЕТРЫ ЗАПУСКА (форма Trigger DAG w/ config)
+---------------------------------------------------------------------
+threshold         порог блокировки. Пусто = порог из обучения модели (сейчас около 0,917).
+chargeback_fee    расход на каждый пропущенный случай мошенничества, USD (по умолчанию 25)
+review_cost       стоимость ручной проверки одной блокировки, USD (по умолчанию 2)
+fp_fixed_cost     фиксированная стоимость одной ложной блокировки, USD (по умолчанию 5)
+fp_revenue_rate   доля суммы, потерянная при ложной блокировке (по умолчанию 0,02)
+force_regenerate  true = пересоздать отчёт и резюме, даже если проверенный отчёт уже есть
+
+Правила:
+ - Другие значения параметров = другой отчёт (новая строка в business_reports), старый сохраняется.
+ - Те же параметры и та же модель = тот же отчёт: повторный запуск не создаёт дубликатов и не вызывает qwen заново.
+ - Хотите заново получить текст от qwen при тех же параметрах: force_regenerate = true.
+ - Допущения по умолчанию лежат в файле assumptions.py (после правки: docker compose build, docker compose up -d airflow).
+
+
+---------------------------------------------------------------------
+4. ИНТЕРФЕЙС AIRFLOW: ВЕРХНЕЕ МЕНЮ
+---------------------------------------------------------------------
+DAGs              список DAG. Колонки: тумблер паузы, имя, Owner, Runs (статусы запусков), Schedule (0 3 * * * = каждый
+                  день в 3:00 UTC), Last Run, Next Run, Recent Tasks, Actions (▶ запуск, корзина). Поиск и фильтры по тегам
+                  (antifraud, batch) сверху. Тумблер выключен = DAG на паузе и по расписанию не запускается.
+Cluster Activity  общая картина: состояние scheduler и базы, число запусков и задач по статусам за период.
+Datasets          не используется в этом проекте.
+Security          List Users / List Roles: пользователи Airflow (дополнительного пользователя можно создать командой, см. п. 9).
+Browse            DAG Runs (все запуски), Task Instances (все задачи всех запусков), Audit Logs (кто и что делал),
+                  Jobs, Task Reschedules, Triggers, DAG Dependencies.
+Admin             Variables, Connections, Pools, XComs, Providers, Plugins: в этом проекте не нужны (параметры передаются
+                  через форму запуска). Configurations отключена.
+Docs              документация Airflow.
+
+
+---------------------------------------------------------------------
+5. ИНТЕРФЕЙС AIRFLOW: ВКЛАДКИ ВНУТРИ DAG
+---------------------------------------------------------------------
+Откройте DAG, кликнув по его имени. Вкладки сверху:
+
+Grid              ГЛАВНАЯ. Слева колонки = запуски (слева направо от старых к новым), строки = задачи. Каждый квадрат =
+                  задача в запуске. Клик по квадрату открывает панель справа: Details (время, попытки, хост), Logs (журнал),
+                  Rendered Template (команда с подставленными параметрами: удобно проверить, что порог и допущения дошли),
+                  XCom (не используется), кнопки Clear и Mark state as.... Клик по заголовку колонки (запуск) показывает
+                  итог запуска и позволяет очистить или пометить весь запуск. Столбики сверху показывают длительность запусков.
+Graph             схема зависимостей: extract_holdout -> ... -> validate_report -> (cleanup, report_published).
+                  Цвет рамки = статус. Клик по задаче открывает панель как в Grid.
+Calendar          календарь запусков по дням: зелёные дни успешные, красные с ошибками.
+Task Duration     график времени выполнения каждой задачи по запускам: видно, какая задача тормозит (score_holdout,
+                  generate_summary).
+Task Tries        число попыток по задачам и запускам.
+Landing Times     время завершения задач относительно начала запуска.
+Gantt             временная диаграмма задач внутри одного запуска: где ждали, а где считали.
+Details           сведения о DAG: расписание, теги, max_active_runs = 1 (одновременно идёт только ОДИН запуск, остальные
+                  стоят в очереди), параметры.
+Code              исходный код DAG (только чтение). Править файл нужно на диске: C:\antifroud\dags\antifraud_prescoring_report.py
+                  (папка подключена к контейнеру; изменения подхватываются примерно за 30 секунд, новые файлы до 5 минут).
+Audit Log         журнал действий по этому DAG: запуски, очистки, смена состояния.
+
+Фильтры над Grid: число запусков (Runs: 25 и т.д.), фильтр по статусу запуска, по типу (manual / scheduled), по задаче.
+Справа кнопка ▶ (Trigger DAG, Trigger DAG w/ config) и меню с действием Delete.
+
+
+---------------------------------------------------------------------
+6. ДЕЙСТВИЯ В ИНТЕРФЕЙСЕ
+---------------------------------------------------------------------
+Запустить DAG
+    DAGs -> тумблер слева включить -> ▶ -> Trigger DAG w/ config -> параметры -> Trigger.
+    Повторный запуск создаёт ещё один запуск (manual__...). Если один запуск идёт, второй ждёт в очереди (queued).
+
+Посмотреть, почему упало
+    Grid -> красный квадрат -> Logs. Читайте ПОСЛЕДНИЕ строки (traceback). Для упавшей задачи включите вкладку попытки (Try 1, Try 2).
+
+Повторить упавшую задачу (все повторы безопасны: расчёт идемпотентный)
+    Grid -> клик по квадрату -> Clear. Опции: Downstream (очистить и всё, что после), Upstream, Past, Future, Only failed.
+    Чаще всего: Clear с включённым Downstream: задача и все следующие перезапускаются.
+
+Остановить или завершить запуск
+    Grid -> клик по заголовку колонки запуска -> Mark state as... failed (или success).
+    Зависший или лишний запуск: Browse -> DAG Runs -> отметить -> Actions -> Delete (или Set state to failed).
+
+Принудительно считать задачу успешной (для отладки)
+    Grid -> клик по квадрату -> Mark state as... success. Не злоупотреблять: следующие задачи могут не найти данных.
+
+Проверить параметры запуска
+    Grid -> задача -> Rendered Template: в команде видно --threshold, --chargeback-fee и т.д.
+
+Найти конкретный запуск
+    Browse -> DAG Runs: список со статусом, временем, типом запуска и параметрами (Conf).
+
+
+---------------------------------------------------------------------
+7. КОМАНДЫ ДЛЯ DAG (CLI Airflow через обёртку af)
+---------------------------------------------------------------------
+# список DAG и ошибки разбора файлов DAG (если DAG не появился в интерфейсе)
+docker compose exec airflow af dags list
+docker compose exec airflow af dags list-import-errors
+
+# пауза и снятие паузы
+docker compose exec airflow af dags pause antifraud_prescoring_report
+docker compose exec airflow af dags unpause antifraud_prescoring_report
+
+# запустить DAG
+docker compose exec airflow af dags trigger antifraud_prescoring_report
+# с параметрами (Windows PowerShell 5.1 требует экранирования кавычек; если не получается, используйте форму в интерфейсе)
+docker compose exec airflow af dags trigger antifraud_prescoring_report --conf '{\"threshold\": 0.5, \"force_regenerate\": true}'
+
+# запуски и их состояние (в колонке run_id скопируйте идентификатор)
+docker compose exec airflow af dags list-runs -d antifraud_prescoring_report
+docker compose exec airflow af dags state antifraud_prescoring_report 2026-11-14T10:00:00+00:00
+
+# задачи DAG и порядок
+docker compose exec airflow af tasks list antifraud_prescoring_report --tree
+
+# состояние каждой задачи в запуске (подставьте настоящий run_id, например manual__2026-11-14T10:00:00+00:00)
+docker compose exec airflow af tasks states-for-dag-run antifraud_prescoring_report "manual__2026-11-14T10:00:00+00:00"
+
+# перезапустить упавшие задачи за период (даты в формате ГГГГ-ММ-ДД)
+docker compose exec airflow af tasks clear antifraud_prescoring_report -s 2026-11-14 -e 2026-11-15 --only-failed -y
+
+# выполнить DAG целиком прямо в терминале без scheduler (тяжёлая операция: скоринг, qwen)
+docker compose exec airflow af dags test antifraud_prescoring_report 2026-11-15
+
+# выполнить ОДНУ задачу в терминале (состояние в базе не сохраняется)
+docker compose exec airflow af tasks test antifraud_prescoring_report wait_for_llm 2026-11-15
+
+# шаги конвейера можно запускать и без Airflow, напрямую
+docker compose exec airflow python /app/pipeline.py wait-llm --timeout-min 1
+
+# удалить DAG из метаданных вместе с историей запусков (файл DAG остаётся и зарегистрируется снова)
+docker compose exec airflow af dags delete antifraud_prescoring_report -y
+
+
+---------------------------------------------------------------------
+8. ЛОГИ
+---------------------------------------------------------------------
+# логи самого Airflow (scheduler и webserver)
+docker compose logs --tail 100 airflow
+docker compose logs -f airflow                  # в реальном времени (выход: Ctrl+C)
+
+# последние строки журнала самой свежей задачи
+docker compose exec airflow sh -c 'tail -n 60 $(ls -t /opt/airflow/logs/dag_id=antifraud_prescoring_report/run_id=*/task_id=*/attempt=*.log | head -1)'
+
+# журнал конкретной задачи (замените имя: generate_summary, validate_report, score_holdout ...)
+docker compose exec airflow sh -c 'tail -n 80 $(ls -t /opt/airflow/logs/dag_id=antifraud_prescoring_report/run_id=*/task_id=generate_summary/attempt=*.log | head -1)'
+
+# что писала модель: в журнале generate_summary строки с фактами и попытками
+docker compose exec airflow sh -c 'grep -F -e llm] -e summary] $(ls -t /opt/airflow/logs/dag_id=antifraud_prescoring_report/run_id=*/task_id=generate_summary/attempt=*.log | head -1)'
+
+# что вообще есть
+docker compose exec airflow sh -c 'ls -t /opt/airflow/logs/dag_id=antifraud_prescoring_report'
+
+# где выполняются задачи: временная папка /opt/airflow/work (удаляется задачей cleanup)
+
+
+---------------------------------------------------------------------
+9. ПОЛЬЗОВАТЕЛИ AIRFLOW
+---------------------------------------------------------------------
+docker compose exec airflow af users list
+# добавить ещё одного администратора
+docker compose exec airflow af users create --username ivan --password ПАРОЛЬ --firstname Ivan --lastname Ivanov --role Admin --email ivan@example.com
+# Пароль admin берётся из .env (AIRFLOW_ADMIN_PASSWORD). Сменили пароль в .env -> docker compose up -d airflow;
+# новый пароль применится при старте, остальные сессии при этом сохранятся.
+
+
+---------------------------------------------------------------------
+10. ОТЧЁТ: ГДЕ ЕГО СМОТРЕТЬ
+---------------------------------------------------------------------
+# в панели мониторинга: http://localhost:8502, раздел внизу страницы
+
+# резюме и ключевые показатели в консоли (кодировка UTF-8, иначе кириллица искажается в PowerShell 5.1)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$r = Invoke-WebRequest http://localhost:8000/reports/latest -UseBasicParsing
+$j = [System.Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray()) | ConvertFrom-Json
+$j.summary
+$j.metrics | Select-Object prevented_loss, incurred_loss, fp_cost, review_cost, net_effect, baseline_loss, loss_reduction_pct
+
+# все отчёты и их статусы
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT left(report_key,8) AS key, status, summary_source, llm_model, verified_at FROM business_reports ORDER BY updated_at DESC"
+
+# сетка порогов и чистый эффект в последнем проверенном отчёте
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT s->>'threshold' AS threshold, s->>'tp' AS tp, s->>'fp' AS fp, s->>'fn' AS fn, s->>'net_effect' AS net_effect FROM business_reports r, jsonb_array_elements(r.metrics->'threshold_scan') s WHERE r.report_key = (SELECT report_key FROM business_reports WHERE status='verified' ORDER BY verified_at DESC LIMIT 1) ORDER BY (s->>'threshold')::float"
+
+# результаты прескоринга: одна версия модели, строк должно быть 555 719
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT model_version, count(*) AS rows, sum(is_fraud_pred::int) AS blocked FROM prescoring_results GROUP BY 1"
+
+# очистить результаты прескоринга и отчёты (выборка holdout_transactions остаётся)
+docker compose exec db psql -U antifraud -d antifraud -c "TRUNCATE prescoring_results, business_reports"
+
+# причина отклонённого отчёта (status = rejected)
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT validation->'checks' FROM business_reports WHERE status='rejected'"
+
+
+---------------------------------------------------------------------
+11. QWEN (OLLAMA): ПРОВЕРКА И РАБОТА
+---------------------------------------------------------------------
+# состояние контейнера (должен быть healthy: модель скачана)
+docker compose ps ollama
+docker compose logs -f ollama                   # ход скачивания модели (около 2 ГБ при первом старте)
+
+# какие модели скачаны / что сейчас загружено в память
+docker compose exec ollama ollama list
+docker compose exec ollama ollama ps
+
+# поговорить с моделью прямо в терминале (выход: /bye)
+docker compose exec ollama ollama run qwen2.5:3b
+# один вопрос без интерактива
+docker compose exec ollama ollama run qwen2.5:3b "Одним предложением: что такое антифрод?"
+
+# проверить доступность Ollama так, как её видит DAG (из контейнера airflow)
+docker compose exec airflow python -c "import urllib.request as u; print(u.urlopen('http://ollama:11434/api/tags').read().decode())"
+
+# где настраивается резюме
+#   report_llm.py   SYSTEM_PROMPT: правила для модели (после правки: docker compose build, docker compose up -d airflow)
+#   finance.py      build_facts: факты, которые видит модель; verify_summary: проверка чисел
+# Модель получает ГОТОВЫЕ факты и ничего не считает; в журнале generate_summary видно, какие факты ей отправлены.
+
+# что писала модель по попыткам (текст, лишние числа, перепутанные показатели)
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT a->>'attempt' AS n, a->>'ok' AS ok, a->'check'->'unknown_numbers' AS unknown, a->'check'->'mislabeled_numbers' AS mislabeled, left(a->>'text', 300) AS text FROM business_reports r, jsonb_array_elements(r.validation->'llm_attempts') a WHERE r.report_key = (SELECT report_key FROM business_reports ORDER BY updated_at DESC LIMIT 1)"
+
+# источник резюме в отчёте: llm = написала модель и текст прошёл проверку;
+# template_fallback = за 3 попытки модель не прошла проверку, взят шаблонный текст (числа те же, отчёт честный).
+# Чтобы в таком случае DAG падал, а не брал шаблон: в docker-compose.yml у сервиса airflow поставить
+# REPORT_ALLOW_TEMPLATE_FALLBACK: "0", затем docker compose up -d airflow
+
+# получить новый текст от модели при тех же параметрах: запуск DAG с force_regenerate = true
+
+# сменить модель (в .env): OLLAMA_MODEL=qwen2.5:7b (лучше следует правилам, нужно около 6 ГБ памяти, медленнее на CPU)
+#   другие варианты: llama3.2:3b, gemma2:2b
+docker compose up -d ollama airflow
+docker compose logs -f ollama                   # дождаться скачивания новой модели
+# для новой модели создастся НОВЫЙ отчёт (модель входит в ключ отчёта), старый сохранится
+# удалить ненужную модель с диска
+docker compose exec ollama ollama rm qwen2.5:3b
+
+# освободить память
+docker compose stop ollama
+# ВНИМАНИЕ: пока ollama остановлена, задача wait_for_llm ждёт до 45 минут, а потом падает.
+docker compose start ollama                     # включить обратно перед запуском DAG
+
+# время: на CPU qwen2.5:3b пишет резюме 1-5 минут за попытку; всего до 3 попыток.
+
+
+---------------------------------------------------------------------
+12. ЧАСТЫЕ ПРОБЛЕМЫ
+---------------------------------------------------------------------
+Airflow: Internal Server Error
+    docker compose exec db psql -U antifraud -d airflow -c "TRUNCATE session" ; обновить страницу и войти заново
+
+DAG не виден в списке
+    docker compose exec airflow af dags list-import-errors ; проверить, что папка C:\antifroud\dags подключена и в ней файл
+    antifraud_prescoring_report.py ; новые файлы подхватываются до 5 минут
+
+DAG виден, но не запускается по расписанию
+    выключен тумблер паузы (включить); расписание 3:00 UTC; одновременно идёт один запуск (max_active_runs = 1)
+
+Запуск в статусе queued очень долго
+    предыдущий запуск ещё идёт: подождать или завершить его (Mark state as... failed)
+
+extract_holdout: "Таблица holdout_transactions пуста"
+    docker compose --profile tools run --rm holdout-loader
+
+score_holdout: нет файла model.joblib
+    модель не обучена (docker compose --profile train run --rm train), затем docker compose restart api airflow
+
+score_holdout: Killed / код -9 / задача внезапно красная без traceback
+    не хватило памяти. Docker Desktop -> Settings -> Resources -> Memory: 10-12 ГБ; затем Clear у задачи
+
+wait_for_llm долго ждёт или падает
+    docker compose ps ollama (должна быть healthy); docker compose logs -f ollama (идёт скачивание модели)
+
+generate_summary: источник template_fallback
+    модель три раза не прошла проверку чисел (путала показатели или писала лишние числа): см. запрос с попытками в п. 11;
+    можно взять более сильную модель (qwen2.5:7b) или принять шаблонное резюме
+
+validate_report красная, отчёт rejected
+    SELECT validation->'checks' FROM business_reports WHERE status='rejected' (п. 10): там причина
+
+На панели мониторинга пусто в разделе отчёта
+    нет отчёта со статусом verified: дождаться завершения DAG (во время перегенерации отчёт на несколько минут скрыт)
+
+Задачи красные после изменения кода в pipeline.py, finance.py, report_llm.py
+    эти файлы встроены в образ: docker compose build ; docker compose up -d airflow
+    (изменения в файле DAG из папки dags подхватываются сами, пересборка не нужна)

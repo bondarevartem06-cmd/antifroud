@@ -4,11 +4,3 @@ artifacts/
 results/
 out_*/
 __pycache__/
-.venv/
-venv/
-.idea/
-*.csv
-*.joblib
-*.pkl
-*.zip
-files3/

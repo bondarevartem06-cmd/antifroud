@@ -1,0 +1,224 @@
+﻿ГАЙД: MLFLOW, РЕЕСТР МОДЕЛЕЙ, /explain, БАЗА ЗНАНИЙ (PGVECTOR) И АССИСТЕНТ
+=====================================================================
+Все команды выполняются в PowerShell в папке проекта (cd C:\antifroud) при запущенном Docker Desktop.
+Строки с # это пояснения. Адреса:
+    http://localhost:5000   MLflow (эксперименты и реестр моделей)
+    http://localhost:8501   интерфейс оператора (объяснение решений, чат с ассистентом)
+    http://localhost:8502   панель мониторинга
+    http://localhost:8000/docs   API (Swagger)
+    http://localhost:8081   Airflow        http://localhost:8080   Adminer (база)
+
+---------------------------------------------------------------------
+1. ЧТО ДОБАВЛЕНО
+---------------------------------------------------------------------
+Сервисы compose:  mlflow (сервер, метаданные в PostgreSQL, база "mlflow"), db теперь образ pgvector/pgvector:pg16,
+                  ollama скачивает ещё и nomic-embed-text (векторы для поиска), разовые: docs-indexer, registry-tool, eval-assistant.
+Код:  train_mlflow.py (обучение, 3 запуска), registry_tool.py (реестр, откат), model_registry.py (загрузка champion),
+      explain.py + feature_dictionary.py (/explain), embeddings.py + rag.py + index_docs.py (pgvector),
+      assistant.py + assistant_queries.py (маршрутизатор, 10 запросов), routes_ai.py, eval_assistant.py,
+      migration 0003 (расширение vector, doc_chunks, assistant_dialogs, shap/model_version в decisions),
+      обновлены main.py, serving.py, pipeline.py, frontend.py, db.py, report_llm.py, Dockerfile, docker-compose.yml.
+Папки:  docs/ (7 документов базы знаний), eval/ (20 тестовых вопросов).
+
+---------------------------------------------------------------------
+2. УСТАНОВКА ОБНОВЛЕНИЯ (один раз)
+---------------------------------------------------------------------
+# 2.1 Распаковать архив поверх проекта (папки data и artifacts и файл .env не затрагиваются)
+Expand-Archive "$env:USERPROFILE\Downloads\antifraud_mlflow_rag_update.zip" -DestinationPath C:\antifroud -Force
+
+# 2.2 Добавить в .env модель для векторов (остальные переменные уже есть)
+Add-Content -Encoding ascii .env "OLLAMA_EMBED_MODEL=nomic-embed-text"
+
+# 2.3 ВАЖНО: образ базы данных заменён на pgvector и том называется теперь pgdata_vec.
+#     База стартует ПУСТОЙ: журнал решений, результаты прескоринга и отчёты старого тома не переносятся.
+#     Всё восстанавливается за 10-15 минут: holdout-loader (п. 3), запуск DAG (отчёт), метрики накопятся заново.
+#     Старый том можно удалить позже: docker volume rm antifroud_pgdata
+#     (Разница образов: старый postgres:16-alpine и новый pgvector/pgvector:pg16 на Debian: на одном томе их смешивать нельзя.)
+
+# 2.4 Сборка и запуск (первая сборка 10-15 минут: образ mlflow; ollama докачивает вторую модель)
+docker compose build
+docker compose up -d
+docker compose ps -a
+# ждать: db healthy, migrate Exited (0), mlflow healthy, ollama healthy (после скачивания обеих моделей), api healthy.
+# Если api ругается на модель: сначала выполните п. 3 (обучение), затем docker compose restart api.
+
+---------------------------------------------------------------------
+3. ДАННЫЕ, ОБУЧЕНИЕ В MLFLOW, ИНДЕКСАЦИЯ ЗНАНИЙ
+---------------------------------------------------------------------
+docker compose --profile tools run --rm holdout-loader        # отложенная выборка в PostgreSQL (идемпотентно)
+docker compose --profile train run --rm train                 # 3 запуска обучения: baseline, deeper, regularized
+docker compose --profile tools run --rm docs-indexer          # индексация docs/ в pgvector (повтор безопасен)
+docker compose restart api                                    # если api стартовал до обучения
+
+# Обучение печатает по каждому запуску: версия, PR-AUC, F1, порог; в конце: какая версия стала champion.
+# Модель обучается заново на данных data\fraudTrain.csv, 10-25 минут (признаки считаются один раз для всех запусков).
+
+---------------------------------------------------------------------
+4. MLFLOW: ЗАПУСКИ, ПАРАМЕТРЫ, МЕТРИКИ, АРТЕФАКТЫ, РЕЕСТР (http://localhost:5000)
+---------------------------------------------------------------------
+Вкладка Experiments -> антифрод-эксперимент antifraud-lgbm: список запусков baseline / deeper / regularized.
+  Клик по запуску: Parameters (n_estimators, learning_rate, num_leaves, ...), Metrics (roc_auc, pr_auc, f1, precision, recall,
+  threshold, fit_seconds), Artifacts: model/model.joblib, model/feature_dictionary.json, reports/feature_importance.csv,
+  reports/pr_curve.png, reports/run_summary.json.
+  Сравнение: отметить несколько запусков -> Compare (таблица параметров и метрик, графики).
+Вкладка Models -> antifraud: версии 1, 2, 3; у версии, которую использует сервис, псевдоним champion.
+  В версии видны теги: pr_auc, f1, threshold, promoted_at, replaces (какую версию заменила), rolled_back_from.
+Метаданные MLflow лежат в PostgreSQL (база mlflow): docker compose exec db psql -U antifraud -d mlflow -c "\dt"
+
+# Состояние реестра из консоли
+docker compose --profile tools run --rm registry-tool list
+docker compose --profile tools run --rm registry-tool status
+# Какая модель сейчас работает в сервисе скоринга
+Invoke-RestMethod http://localhost:8000/model | ConvertTo-Json
+# (в ответе: source = registry, version, label = v3, порог; если реестр пуст, source = file: запасной файл)
+
+---------------------------------------------------------------------
+5. ДЕМОНСТРАЦИЯ ОТКАТА НА ПРЕДЫДУЩУЮ ВЕРСИЮ
+---------------------------------------------------------------------
+# Автоматическая демонстрация: состояние до, откат, перезагрузка сервиса, состояние после, возврат
+docker compose --profile tools run --rm registry-tool demo-rollback --api http://api:8000 --restore
+# Что увидите: "до отката: сервис использует v3, порог ..., скор тестовой операции ..." -> "ОТКАТ: champion версия 3 -> версия 1"
+#   -> "после отката: сервис использует v1, порог ... (другие порог и скор)" -> "после возврата: v3".
+# Если у champion нет предыдущей версии, демонстрация сама повышает другую версию, чтобы было куда откатываться.
+
+# Вручную
+docker compose --profile tools run --rm registry-tool rollback                 # champion -> предыдущая версия
+docker compose --profile tools run --rm registry-tool promote --version 3      # вернуть версию 3
+Invoke-RestMethod -Method Post http://localhost:8000/model/reload              # подхватить сразу (иначе сервис сам, раз в 30 с)
+Invoke-RestMethod http://localhost:8000/model
+
+# Какой версией принято каждое решение (поле model_version хранится в decisions)
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT model_version, count(*), min(created_at) FROM decisions GROUP BY 1"
+
+# DAG прескоринга тоже берёт модель по псевдониму champion: после отката запустите DAG в Airflow,
+# результаты запишутся под версией v1 отдельно от v3, отчёт будет свой.
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT model_version, count(*) FROM prescoring_results GROUP BY 1"
+
+---------------------------------------------------------------------
+6. /explain: ОБЪЯСНЕНИЕ РЕШЕНИЯ (SHAP, СЛОВАРЬ ПРИЗНАКОВ, ТЕКСТ LLM, ПРОВЕРКА ЧИСЕЛ)
+---------------------------------------------------------------------
+# В интерфейсе оператора (http://localhost:8501): режим 1 или 2 -> оценить операцию -> внизу "Объяснение решения" ->
+#   кнопка "Объяснить решение": текст, диаграмма вкладов признаков, таблица признаков с описаниями, блок "Проверка чисел".
+# Из консоли:
+$id = docker compose exec -T db psql -U antifraud -d antifraud -At -c "SELECT transaction_id FROM decisions ORDER BY created_at DESC LIMIT 1"
+$b = @{ transaction_id = $id.Trim() } | ConvertTo-Json
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Invoke-RestMethod -Uri http://localhost:8000/explain -Method Post -ContentType "application/json" -Body $b | ConvertTo-Json -Depth 6
+# Поля ответа: decision, score, threshold, model_version, text, source (llm | template_fallback), verification (проверка чисел),
+#   features (название и описание из словаря признаков, значение, вклад SHAP, влияние), shap (базовый уровень, итог в log-odds).
+# Готовое объяснение сохраняется в decisions.explanation: повторный запрос мгновенный (cached = true);
+#   принудительно заново: "refresh": true.
+# Как это работает: при скоринге сохраняются SHAP-вклады (TreeSHAP LightGBM); qwen получает готовые факты и пишет текст;
+#   каждое число сверяется с фактами (до 3 попыток), иначе шаблонный текст с пометкой template_fallback.
+# SHAP-вклады решений, принятых ДО обновления, не сохранены: такие операции объяснить нельзя, оцените операцию заново.
+
+---------------------------------------------------------------------
+7. БАЗА ЗНАНИЙ docs/ И ПОИСК top-k (PGVECTOR)
+---------------------------------------------------------------------
+# Документов 7: обзор системы, признаки модели, модель и порог, инструкция оператора, финансовые допущения,
+#   Airflow и прескоринг, MLflow и откат.  Свои документы: положить .md в папку docs\ и выполнить индексацию.
+docker compose --profile tools run --rm docs-indexer                  # индексация (идемпотентно: неизменённые фрагменты пропускаются)
+# Принудительно пересчитать все векторы: docker compose --profile tools run --rm docs-indexer python index_docs.py --force
+# Поиск top-k вручную (k = число фрагментов)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Invoke-RestMethod "http://localhost:8000/knowledge/search?q=как откатить модель&k=3" | ConvertTo-Json -Depth 4
+# В базе
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT doc_path, count(*) AS chunks, min(embed_model) FROM doc_chunks GROUP BY 1 ORDER BY 1"
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT extname, extversion FROM pg_extension WHERE extname='vector'"
+# Устройство: таблица doc_chunks (текст фрагмента, вектор vector(768), embed_model), индекс HNSW по косинусной близости,
+#   поиск: ORDER BY embedding <=> запрос LIMIT k. Векторы считает nomic-embed-text в Ollama.
+
+---------------------------------------------------------------------
+8. АССИСТЕНТ: МАРШРУТИЗАТОР, ЗАПРОСЫ К ДАННЫМ, ЧАТ
+---------------------------------------------------------------------
+# В интерфейсе оператора: режим "4. Ассистент (чат)". Слева примеры вопросов. Под каждым ответом: маршрут, запрос,
+#   параметры, источник текста, признак "числа проверены", раскрывающиеся блоки "Данные запроса" и "Источники".
+# Из консоли:
+$b = @{ question = "Сколько операций заблокировано за последние 12 часов?"; session_id = "demo1" } | ConvertTo-Json
+Invoke-RestMethod -Uri http://localhost:8000/assistant -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($b)) | ConvertTo-Json -Depth 6
+
+Маршрутизатор: языковая модель (qwen) получает вопрос и каталог запросов и возвращает JSON по схеме (структурированный вывод
+Ollama): route (data | docs | explain | smalltalk), query_id, параметры (hours, days, limit, min_score, cc_num), transaction_ref.
+Ответ проверяется (pydantic, query_id из каталога); при ошибке вторая попытка; если языковая модель недоступна, срабатывают
+правила (router_source = heuristic). SQL ассистент НЕ пишет: выбирается готовый запрос, параметры проверяются и
+передаются как связанные (транзакция только для чтения, таймаут 8 с).
+Маршруты:  data -> параметризованный запрос;  docs -> поиск top-k в pgvector и ответ по найденному (источники показаны);
+           explain -> объяснение решения (номер операции или "последняя заблокированная");  smalltalk -> подсказка.
+
+Каталог запросов к данным (10):
+  decisions_summary         сколько операций оценено и заблокировано за hours
+  model_quality             precision, recall, accuracy по размеченным за hours
+  top_blocked_categories    категории с наибольшим числом блокировок за days (limit)
+  recent_blocked            последние заблокированные (limit, min_score)
+  service_availability      доля успешных запросов /predict, ошибки, время ответа за hours
+  card_history              решения по номеру карты cc_num за hours (limit)
+  latest_business_report    чистый эффект и потери последнего проверенного отчёта
+  holdout_fraud_by_category доля мошенничества по категориям в отложенной выборке (limit)
+  prescoring_by_model       результаты прескоринга по версиям модели
+  avg_amount_by_decision    средняя сумма заблокированных и пропущенных за days
+
+Журнал диалогов (таблица assistant_dialogs: вопрос, маршрут, источник маршрутизатора, запрос, параметры, ответ, источники, время):
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT id, to_char(created_at,'HH24:MI:SS') t, route, router_source, query_id, left(question,60) q, round(latency_ms) ms FROM assistant_dialogs ORDER BY id DESC LIMIT 15"
+
+---------------------------------------------------------------------
+9. ОЦЕНКА АССИСТЕНТА НА 20 ТЕСТОВЫХ ВОПРОСАХ
+---------------------------------------------------------------------
+# Набор: eval\assistant_questions.json (9 вопросов по данным, 7 по базе знаний, 2 на объяснение, 2 прочих).
+docker compose --profile tools run --rm eval-assistant                       # ответы по шаблону (быстро, проверяет маршрутизацию и поиск)
+docker compose --profile tools run --rm eval-assistant python eval_assistant.py --api http://api:8000 --answer-mode llm   # полный прогон с qwen (долго)
+# Итог: точность маршрута, точность query_id и параметров, попадание нужного документа в top-k и на 1-е место,
+#   доля ответов с проверенными числами, доля маршрутов от языковой модели, среднее время; список ошибок маршрутизации.
+# Результат сохраняется в eval\last_run.json; диалоги прогона лежат в assistant_dialogs с меткой eval_run.
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT eval_run, count(*), round(avg(latency_ms)) FROM assistant_dialogs WHERE eval_run IS NOT NULL GROUP BY 1 ORDER BY 1 DESC"
+# На моей проверке (языковую модель изображала имитация поверх правил, не настоящий qwen): маршрут 95%, query_id 100%,
+#   документ в top-k 100%. Реальные цифры для qwen2.5:3b получите вы этой командой.
+
+---------------------------------------------------------------------
+10. ЧЕК-ЛИСТ ПРИЁМКИ: ТРЕБОВАНИЕ -> КАК ПОКАЗАТЬ
+---------------------------------------------------------------------
+mlflow в compose, метаданные в PostgreSQL      docker compose ps mlflow ; docker compose exec db psql -U antifraud -d mlflow -c "\dt"
+2+ запуска с параметрами, метриками, артефактами   http://localhost:5000 -> Experiments (три запуска, раздел Artifacts)
+модель antifraud в реестре, champion           http://localhost:5000 -> Models ; registry-tool list
+сервис и DAG берут модель из реестра           Invoke-RestMethod http://localhost:8000/model (source = registry); DAG: журнал score_holdout "модель v3"
+откат на предыдущую версию                     registry-tool demo-rollback (п. 5)
+/explain: SHAP, словарь, текст LLM, проверка   п. 6 и интерфейс оператора
+объяснение в интерфейсе оператора              http://localhost:8501 -> оценить операцию -> "Объяснить решение"
+база знаний docs/ не менее 5 документов         dir docs  (7 файлов); п. 7
+pgvector, индексация, top-k                    п. 7 (docs-indexer, /knowledge/search, таблица doc_chunks)
+маршрутизатор со структурированным выводом     п. 8, assistant_dialogs.router_source
+не менее 5 параметризованных запросов          п. 8, каталог из 10 запросов
+POST /assistant и чат                           п. 8 и режим 4 в интерфейсе оператора
+журнал диалогов и оценка на 20 вопросах        п. 8, п. 9
+
+---------------------------------------------------------------------
+11. ЧАСТЫЕ ПРОБЛЕМЫ
+---------------------------------------------------------------------
+api не стартует: "в реестре нет модели antifraud@champion" и нет файла artifacts\model.joblib
+    сначала обучите (п. 3), затем docker compose restart api
+mlflow: 403 при обращении из других контейнеров
+    в docker-compose.yml у сервиса mlflow должна быть MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE: "true"
+migrate падает на CREATE EXTENSION vector
+    запущен старый образ postgres:16-alpine без pgvector: проверьте image: pgvector/pgvector:pg16 и том pgdata_vec
+docs-indexer ждёт или падает: ollama не healthy
+    docker compose logs -f ollama : идёт скачивание nomic-embed-text; EMBED_BACKEND=hash (в compose) позволяет работать без Ollama,
+    но тогда ВСЁ индексируется и ищется этим способом (поиск хуже, чисто по словам)
+"Ассистент: База знаний недоступна" / "пуста"
+    выполните docs-indexer
+/explain отвечает "SHAP-вклады не сохранены"
+    операция оценена до обновления: оцените её заново
+В чате долгие ответы
+    выберите "по шаблону (быстро)" или дождитесь qwen (CPU: до минуты на ответ)
+Файл model.joblib старой модели
+    artifacts\model.joblib теперь запасной: его пишет train_mlflow.py из реестра; основной источник модели: MLflow
+
+---------------------------------------------------------------------
+12. ЧТО ПРОВЕРЕНО, А ЧТО НЕТ
+---------------------------------------------------------------------
+Проверено на настоящих PostgreSQL 16 + pgvector 0.6, MLflow 3.18 (сервер) и mlflow-skinny (клиент), синтетических данных:
+  миграции 0001-0003; сервер MLflow с метаданными в PostgreSQL; 3 запуска обучения с артефактами; регистрация версий,
+  псевдоним, повышение, откат, горячая перезагрузка в сервисе; загрузка модели в шаге DAG; SHAP и /explain
+  (повторы, кэш, шаблон при ошибках); индексация, повторная индексация, поиск top-k; ассистент (все маршруты, резервный
+  маршрутизатор, недоступность Ollama); оценка на 20 вопросах; демонстрация отката на живом API; YAML compose.
+НЕ проверено (нет Docker и настоящих моделей в моей среде): сборка образов и запуск compose; qwen2.5:3b и nomic-embed-text
+  (в тестах их заменяла имитация: качество маршрутизации и ответов настоящей модели покажет п. 9); интерфейс Streamlit
+  (чат и панель объяснения проверены только на синтаксис).

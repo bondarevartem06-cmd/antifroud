@@ -1,0 +1,439 @@
+﻿ШПАРГАЛКА ПО КОМАНДАМ: АНТИФРОД (Docker, PostgreSQL, Alembic)
+=====================================================================
+Все команды выполняются в PowerShell, в папке проекта:
+
+    cd C:\antifroud
+
+Перед любой командой docker должен быть запущен Docker Desktop
+(зелёный индикатор "Engine running" в левом нижнем углу окна).
+Строки, начинающиеся с #, это пояснения, их вводить не нужно.
+
+
+---------------------------------------------------------------------
+0. АДРЕСА В БРАУЗЕРЕ
+---------------------------------------------------------------------
+http://localhost:8501        интерфейс оператора (frontend)
+http://localhost:8502        панель мониторинга (dashboard)
+http://localhost:8000/docs   API и Swagger
+http://localhost:8081        Airflow (оркестратор): логин из .env (AIRFLOW_ADMIN_USER / AIRFLOW_ADMIN_PASSWORD)
+http://localhost:8000/reports/latest   последний проверенный бизнес-отчёт (JSON)
+http://localhost:8080        Adminer (просмотр базы)
+                             System: PostgreSQL, Server: db,
+                             логин, пароль и база: из файла .env
+
+
+---------------------------------------------------------------------
+1. DOCKER DESKTOP
+---------------------------------------------------------------------
+# запустить Docker Desktop из PowerShell
+& "C:\Users\User\AppData\Local\Programs\DockerDesktop\Docker Desktop.exe"
+
+# движок работает? (в выводе должен быть раздел Server)
+docker version
+
+# ошибка "failed to connect to the docker API ..." = Docker Desktop не запущен
+
+
+---------------------------------------------------------------------
+2. ФАЙЛ .env (ПАРОЛЬ БАЗЫ), создаётся один раз
+---------------------------------------------------------------------
+$pw = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 24 | ForEach-Object {[char]$_})
+@"
+POSTGRES_USER=antifraud
+POSTGRES_PASSWORD=$pw
+POSTGRES_DB=antifraud
+"@ | Set-Content -Encoding ascii .env
+
+# Файл .env нужен для ЛЮБОЙ команды docker compose. На GitHub его загружать нельзя.
+# Пароль действует только на момент ПЕРВОГО создания базы. Если потом изменить его
+# в .env, база его не примет: либо верните старый, либо удалите том (см. пункт 9).
+
+
+---------------------------------------------------------------------
+3. ЗАПУСК, ОСТАНОВКА, ПЕРЕЗАПУСК
+---------------------------------------------------------------------
+# собрать образ (после изменения любого .py, Dockerfile, requirements)
+docker compose build
+
+# запустить всё: db, migrate, adminer, api, frontend, dashboard
+docker compose up -d
+
+# состояние контейнеров (migrate со статусом Exited (0) = это нормально)
+docker compose ps -a
+
+# остановить всё (данные базы сохраняются)
+docker compose down
+
+# перезапустить один сервис
+docker compose restart api
+docker compose restart frontend
+docker compose restart dashboard
+
+# остановить / запустить один сервис
+docker compose stop frontend
+docker compose start frontend
+
+# собрать и сразу запустить заново после правки кода
+docker compose build
+docker compose up -d
+
+
+---------------------------------------------------------------------
+4. ПРОСМОТР КОНТЕЙНЕРОВ И ЛОГОВ
+---------------------------------------------------------------------
+docker compose ps                    # контейнеры проекта
+docker compose ps -a                 # включая остановленные
+docker ps                            # все запущенные контейнеры на компьютере
+docker ps -a                         # и остановленные
+docker stats                         # загрузка процессора и памяти (выход: Ctrl+C)
+docker images                        # образы
+
+docker compose logs api              # лог сервиса
+docker compose logs -f api           # лог в реальном времени (выход: Ctrl+C)
+docker compose logs --tail 50 api    # последние 50 строк
+docker compose logs migrate          # что сделали миграции
+docker compose logs db               # лог базы
+docker compose logs frontend
+docker compose logs dashboard
+
+# файлы внутри контейнера
+docker compose exec api ls -la /app
+docker compose exec api ls -la /app/artifacts
+
+# зайти внутрь контейнера (выход: exit)
+docker compose exec api sh
+
+
+---------------------------------------------------------------------
+5. ОБУЧЕНИЕ МОДЕЛИ
+---------------------------------------------------------------------
+# нужны data\fraudTrain.csv и data\fraudTest.csv; занимает 10-30 минут
+docker compose --profile train run --rm train
+
+# результат: artifacts\model.joblib (должен быть ФАЙЛОМ на мегабайты)
+dir artifacts
+
+# обучить на меньшей выборке строк (быстрее, меньше памяти)
+docker compose --profile train run --rm train python train_final.py --train data/fraudTrain.csv --out artifacts --max_rows 100000
+
+# ПОСЛЕ обучения перезапустить сервис, чтобы он загрузил новую модель
+docker compose restart api
+
+# если model.joblib оказался ПАПКОЙ (в dir у него буква d), удалить и обучить заново
+Remove-Item -Recurse -Force artifacts\model.joblib
+
+# нехватка памяти: контейнер завершается с кодом 137 / "Killed".
+# Docker Desktop -> Settings -> Resources -> Memory: 8 ГБ
+
+
+---------------------------------------------------------------------
+6. ТЕСТ И ОЦЕНКА МОДЕЛИ
+---------------------------------------------------------------------
+# честная оценка на fraudTest.csv: ROC-AUC, PR-AUC, precision, recall, топ-доли, важность признаков
+docker compose --profile train run --rm train python evaluate.py --train data/fraudTrain.csv --test data/fraudTest.csv --model artifacts/model.joblib
+
+# сравнение моделей и наборов признаков (score.py); результаты в папке results
+docker compose --profile experiments run --rm experiments
+
+
+---------------------------------------------------------------------
+7. ПОТОК ОПЕРАЦИЙ (REPLAY) ДЛЯ ДАШБОРДА
+---------------------------------------------------------------------
+# 300 реальных операций из теста (по умолчанию)
+docker compose --profile replay run --rm replay
+
+# своя серия: сколько, задержка, с какой строки (в конце печатаются Precision/Recall)
+docker compose --profile replay run --rm replay --csv data/fraudTest.csv --count 5000 --delay 0 --start 0
+
+# для честного замера: очистить базу и перезапустить api (пункт 8), затем подать поток
+
+
+---------------------------------------------------------------------
+8. БАЗА ДАННЫХ POSTGRES
+---------------------------------------------------------------------
+# таблицы: requests (все запросы), decisions (решения), labels (метки)
+
+# вход в консоль psql (выход: \q)
+docker compose exec db psql -U antifraud -d antifraud
+
+# список таблиц
+docker compose exec db psql -U antifraud -d antifraud -c "\dt"
+
+# структура таблицы
+docker compose exec db psql -U antifraud -d antifraud -c "\d decisions"
+
+# сколько записей в таблицах
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT (SELECT count(*) FROM requests) AS requests, (SELECT count(*) FROM decisions) AS decisions, (SELECT count(*) FROM labels) AS labels"
+
+# запросы по эндпоинтам и статусам (видно ошибки 422/500)
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT endpoint, status_code, count(*) FROM requests GROUP BY 1,2 ORDER BY 1,2"
+
+# последние ошибочные запросы
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT created_at, endpoint, status_code, error_type, left(error_detail,60) AS detail FROM requests WHERE NOT ok ORDER BY created_at DESC LIMIT 10"
+
+# последние 10 решений модели
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT created_at, amt, category, round(fraud_score::numeric,4) AS score, is_fraud_pred, threshold FROM decisions ORDER BY created_at DESC LIMIT 10"
+
+# матрица ошибок модели
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT count(*) FILTER (WHERE d.is_fraud_pred AND l.is_fraud) AS tp, count(*) FILTER (WHERE d.is_fraud_pred AND NOT l.is_fraud) AS fp, count(*) FILTER (WHERE NOT d.is_fraud_pred AND l.is_fraud) AS fn, count(*) FILTER (WHERE NOT d.is_fraud_pred AND NOT l.is_fraud) AS tn FROM decisions d JOIN labels l USING (transaction_id)"
+
+# ОЧИСТКА ДАННЫХ (схема таблиц остаётся). Затем перезапустить api, чтобы сбросилась история карт
+docker compose exec db psql -U antifraud -d antifraud -c "TRUNCATE labels, decisions, requests"
+docker compose restart api
+
+# резервная копия базы в файл backup.dump на вашем компьютере
+docker compose exec db pg_dump -U antifraud -F c -f /tmp/backup.dump antifraud
+docker compose cp db:/tmp/backup.dump ./backup.dump
+
+# восстановление из резервной копии
+docker compose cp ./backup.dump db:/tmp/backup.dump
+docker compose exec db pg_restore -U antifraud -d antifraud --clean --if-exists /tmp/backup.dump
+
+# (если в .env другие POSTGRES_USER / POSTGRES_DB, подставьте их вместо antifraud)
+
+
+---------------------------------------------------------------------
+9. ПОЛНЫЙ СБРОС БАЗЫ (УДАЛЯЕТ ВСЕ ДАННЫЕ И ТАБЛИЦЫ)
+---------------------------------------------------------------------
+# ВНИМАНИЕ: -v удаляет том pgdata вместе со всеми данными Postgres!
+docker compose down -v
+docker compose up -d
+# миграции создадут таблицы заново, пароль возьмётся из текущего .env
+# (так же лечится ситуация "пароль в .env не подходит к существующей базе")
+
+
+---------------------------------------------------------------------
+10. МИГРАЦИИ ALEMBIC (отдельный контейнер migrate)
+---------------------------------------------------------------------
+# миграции применяются автоматически при "docker compose up -d".
+# что произошло при последнем применении:
+docker compose logs migrate
+
+# текущая версия схемы в базе
+docker compose run --rm migrate alembic current
+
+# история миграций
+docker compose run --rm migrate alembic history
+
+# применить все миграции вручную
+docker compose run --rm migrate alembic upgrade head
+
+# откатить последнюю миграцию на один шаг назад
+docker compose run --rm migrate alembic downgrade -1
+
+# создать новую пустую миграцию (файл появится в alembic\versions на вашем компьютере)
+docker compose run --rm migrate alembic revision -m "add column"
+# затем откройте созданный файл, впишите изменения в upgrade() и downgrade(),
+# после чего: docker compose run --rm migrate alembic upgrade head
+
+
+---------------------------------------------------------------------
+11. ОБНОВЛЕНИЕ КОДА ПОСЛЕ ПРАВОК
+---------------------------------------------------------------------
+# 1) положить новые файлы в C:\antifroud (папки data, artifacts, файл .env НЕ трогать)
+#    один файл с GitHub (замените имя файла; ветка main или master):
+Invoke-WebRequest "https://raw.githubusercontent.com/bondarevartem06-cmd/antifroud/main/main.py" -OutFile main.py
+#    или, если установлен Git:
+git pull
+
+# 2) пересобрать и перезапустить
+docker compose build
+docker compose up -d
+
+# 3) проверить, что в контейнер попала новая версия (подставьте слово из вашей правки)
+docker compose exec api grep -c "REQUEST_LOG" /app/main.py
+
+# Когда нужно ПЕРЕОБУЧАТЬ модель (пункт 5):
+#   изменились serving.py, compare_models.py, fpgrowth_features.py или train_final.py
+# Достаточно build + up -d:
+#   main.py, db.py, frontend.py, dashboard.py, replay.py, evaluate.py, score.py, plot_results.py
+
+
+---------------------------------------------------------------------
+12. ПРОВЕРКА СЕРВИСА
+---------------------------------------------------------------------
+# сервис жив и база доступна (ответ должен содержать "db":"ok")
+curl http://localhost:8000/health
+
+# метрики, которые читает дашборд
+curl http://localhost:8000/metrics
+
+
+---------------------------------------------------------------------
+13. ДАТАСЕТЫ
+---------------------------------------------------------------------
+# нужны два файла в папке data (имя пишется fraud, с буквой a)
+#   data\fraudTrain.csv  (около 335 МБ)
+#   data\fraudTest.csv   (около 143 МБ)
+mkdir data -ErrorAction SilentlyContinue
+Copy-Item "C:\Users\User\PycharmProjects\pythonProject2\data_ingen\fraudTrain*.csv" data\fraudTrain.csv
+Copy-Item "C:\Users\User\PycharmProjects\pythonProject2\data_ingen\fraudTest*.csv" data\fraudTest.csv
+dir data
+
+
+---------------------------------------------------------------------
+14. ОЧИСТКА МЕСТА НА ДИСКЕ
+---------------------------------------------------------------------
+docker system df              # сколько места занимает Docker
+docker image prune            # удалить неиспользуемые образы
+docker builder prune          # очистить кэш сборки (следующая сборка будет долгой)
+
+
+---------------------------------------------------------------------
+15. ЧАСТЫЕ ОШИБКИ
+---------------------------------------------------------------------
+failed to connect to the docker API ...
+    Docker Desktop не запущен (пункт 1).
+
+FileNotFoundError: data/fraudTrain.csv
+    Нет датасетов в C:\antifroud\data (пункт 13).
+
+FileNotFoundError: artifacts/model.joblib  или  api в статусе exited
+    Нет обученной модели (пункт 5).
+
+IsADirectoryError: artifacts/model.joblib
+    model.joblib стал папкой: удалить её и обучить заново (пункт 5).
+
+error while interpolating ... Set POSTGRES_PASSWORD in .env
+    Нет файла .env или в нём нет пароля (пункт 2).
+
+password authentication failed for user "antifraud"
+    Пароль в .env не совпадает с паролем существующей базы (пункт 9).
+
+api: "Database unavailable" / /health отвечает 503
+    База недоступна: docker compose ps -a, docker compose logs db.
+
+COPY alembic ./alembic ... not found (при docker compose build)
+    В C:\antifroud нет папки alembic или файла alembic.ini.
+
+Порт уже занят (port is already allocated)
+    Закройте программу на этом порту или поменяйте левое число в ports
+    в docker-compose.yml (например "8511:8501").
+
+Контейнер завершился с кодом 137 / Killed
+    Не хватило памяти: Docker Desktop -> Settings -> Resources -> 8 ГБ.
+
+В интерфейсе всё по-старому
+    Не выполнены docker compose build и up -d, либо файл на диске не обновился.
+
+
+---------------------------------------------------------------------
+16. AIRFLOW, OLLAMA И ПРЕСКОРИНГ (бизнес-отчёт)
+---------------------------------------------------------------------
+# --- первый раз: добавить в .env пароль Airflow и модель Ollama (только латиница и цифры в пароле)
+$pw2 = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 24 | ForEach-Object {[char]$_})
+Add-Content -Encoding ascii .env "AIRFLOW_ADMIN_USER=admin"
+Add-Content -Encoding ascii .env "AIRFLOW_ADMIN_PASSWORD=$pw2"
+Add-Content -Encoding ascii .env "OLLAMA_MODEL=qwen2.5:3b"
+# пароль Airflow потом смотреть в файле .env (без него не работает ни одна команда docker compose)
+
+# --- сборка и запуск (первая сборка образа airflow долгая: 10-15 минут)
+docker compose build
+docker compose up -d
+docker compose ps -a
+
+# при первом запуске ollama скачивает модель (около 2 ГБ): ждать, пока ollama станет healthy
+docker compose logs -f ollama
+
+# --- 1) загрузить отложенную выборку fraudTest.csv в PostgreSQL (идемпотентно, можно повторять)
+docker compose --profile tools run --rm holdout-loader
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT count(*), sum(is_fraud::int) AS fraud FROM holdout_transactions"
+
+# --- 2) запустить DAG antifraud_prescoring_report
+# Вариант А (через веб-интерфейс): http://localhost:8081 -> включить тумблер DAG -> кнопка Trigger
+#   (Trigger DAG w/ config: в форме можно менять порог и допущения: комиссия, ручная проверка, стоимость ложной блокировки)
+# Вариант Б (из консоли):
+docker compose exec airflow af dags unpause antifraud_prescoring_report
+docker compose exec airflow af dags trigger antifraud_prescoring_report
+
+# --- состояние запусков и задач
+docker compose exec airflow af dags list-runs -d antifraud_prescoring_report
+docker compose exec airflow af tasks states-for-dag-run antifraud_prescoring_report ИМЯ_ЗАПУСКА
+# логи задач: веб-интерфейс -> DAG -> Graph -> задача -> Logs
+docker compose logs -f airflow
+
+# Задачи DAG по порядку:
+#   extract_holdout -> score_holdout -> load_results -> calc_financials -> wait_for_llm
+#   -> generate_summary -> validate_report -> cleanup
+# Скоринг всей выборки занимает несколько минут; резюме на CPU: 1-3 минуты на попытку (до 3 попыток).
+
+# --- 3) посмотреть отчёт
+(Invoke-RestMethod http://localhost:8000/reports/latest).summary
+Invoke-RestMethod http://localhost:8000/reports/latest | ConvertTo-Json -Depth 6
+# в панели мониторинга http://localhost:8502 раздел "Бизнес-отчёт" внизу страницы
+
+# --- отчёты и результаты в базе
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT report_key, status, summary_source, llm_model, verified_at FROM business_reports ORDER BY created_at DESC"
+docker compose exec db psql -U antifraud -d antifraud -c "SELECT model_version, count(*), sum(is_fraud_pred::int) AS blocked FROM prescoring_results GROUP BY 1"
+# статусы отчёта: metrics (посчитаны показатели) -> drafted (есть резюме) -> verified (проверен) | rejected (проверка не пройдена)
+# в панель и в GET /reports/latest попадает только verified
+
+# --- очистка результатов прескоринга и отчётов (выборка holdout_transactions остаётся)
+docker compose exec db psql -U antifraud -d antifraud -c "TRUNCATE prescoring_results, business_reports"
+
+# --- повторный запуск не создаёт дубликатов:
+#   результаты пишутся по ключу (версия модели, транзакция), отчёт по ключу report_key
+#   (версия модели + порог + допущения + размер выборки + модель LLM).
+#   Если проверенный отчёт с такими параметрами уже есть, он не пересоздаётся.
+#   Пересоздать принудительно: при запуске в форме Trigger включить параметр force_regenerate.
+
+# --- допущения финансовых показателей (комиссия за пропуск, стоимость проверки и т.д.)
+#   задаются в assumptions.py (после правки: docker compose build, docker compose up -d)
+#   или разово параметрами при запуске DAG; сохраняются в каждом отчёте (раздел "Допущения расчёта")
+
+# --- сменить языковую модель: поменять OLLAMA_MODEL в .env (например llama3.2:3b), затем
+docker compose up -d ollama airflow
+# для новой модели создастся новый отчёт (модель входит в ключ), старый сохранится
+
+# --- перезапуск и остановка
+docker compose restart airflow
+docker compose restart ollama
+docker compose stop airflow ollama        # освободить память (ollama занимает несколько ГБ)
+docker compose start ollama airflow
+
+# --- после переобучения модели (пункт 5) выполнить `docker compose restart api airflow`
+#   и снова запустить DAG: у новой модели новая версия (model_version), результаты и отчёт будут новыми
+
+
+---------------------------------------------------------------------
+17. ЧАСТЫЕ ОШИБКИ AIRFLOW / OLLAMA
+---------------------------------------------------------------------
+error while interpolating ... Set AIRFLOW_ADMIN_PASSWORD in .env
+    В .env нет AIRFLOW_ADMIN_PASSWORD (пункт 16, первый шаг).
+
+Задача extract_holdout: "Таблица holdout_transactions пуста"
+    Не загружена выборка: docker compose --profile tools run --rm holdout-loader
+
+Задача score_holdout: FileNotFoundError ... model.joblib
+    Нет обученной модели (пункт 5). Папка artifacts подключена к airflow только для чтения.
+
+Задача wait_for_llm долго ждёт
+    Ollama ещё скачивает модель: docker compose logs -f ollama. Ждёт до 45 минут.
+
+Задача generate_summary: резюме "template_fallback"
+    Языковая модель 3 раза написала числа, которых нет в фактах, и взято шаблонное резюме.
+    Отчёт при этом проверен и честен. Можно взять более сильную модель (llama3.2:3b, qwen2.5:7b)
+    или поставить REPORT_ALLOW_TEMPLATE_FALLBACK: "0" в docker-compose.yml (тогда DAG упадёт).
+
+Задача validate_report упала, статус rejected
+    Числа в резюме не сходятся с метриками или нарушены тождества: см. validation в
+    SELECT validation FROM business_reports WHERE status='rejected'
+
+Контейнер airflow перезапускается
+    docker compose logs airflow ; чаще всего неверный пароль к базе или нет .env
+
+Контейнер ollama не healthy
+    Идёт загрузка модели (до 20-30 минут на медленном интернете) или не хватает места на диске.
+
+Airflow: в браузере "Internal Server Error" (http://localhost:8081)
+    1) открыть адрес в окне инкогнито или очистить cookie для localhost:8081
+       (при каждом старте контейнера пользователь admin пересоздаётся, старая сессия в браузере может ломать страницу)
+    2) docker compose ps -a
+       docker inspect antifroud-airflow-1 --format '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}'
+       # oom=true: не хватило памяти (Docker Desktop -> Settings -> Resources -> 10-12 ГБ)
+    3) docker compose logs --tail 100 airflow
+    4) docker compose restart airflow
+
+Сетка порогов и чистый эффект в последнем проверенном отчёте
+    docker compose exec db psql -U antifraud -d antifraud -c "SELECT s->>'threshold' AS threshold, s->>'tp' AS tp, s->>'fp' AS fp, s->>'fn' AS fn, s->>'net_effect' AS net_effect FROM business_reports r, jsonb_array_elements(r.metrics->'threshold_scan') s WHERE r.report_key = (SELECT report_key FROM business_reports WHERE status='verified' ORDER BY verified_at DESC LIMIT 1) ORDER BY (s->>'threshold')::float"
+

@@ -87,11 +87,34 @@ def insert_decision(d: Dict[str, Any]) -> None:
     with get_engine().begin() as c:
         c.execute(
             text("INSERT INTO decisions (transaction_id, request_id, trans_time, cc_num, amt, category, "
-                 "fraud_score, is_fraud_pred, threshold, reasons) "
+                 "fraud_score, is_fraud_pred, threshold, reasons, model_version, shap) "
                  "VALUES (:transaction_id, :request_id, :trans_time, :cc_num, :amt, :category, "
-                 ":fraud_score, :is_fraud_pred, :threshold, CAST(:reasons AS jsonb))"),
-            {**d, "trans_time": _parse_dt(d.get("trans_time")), "reasons": _json(d["reasons"])},
+                 ":fraud_score, :is_fraud_pred, :threshold, CAST(:reasons AS jsonb), :model_version, CAST(:shap AS jsonb))"),
+            {**d, "trans_time": _parse_dt(d.get("trans_time")), "reasons": _json(d["reasons"]),
+             "model_version": d.get("model_version"), "shap": _json(d.get("shap"))},
         )
+
+
+def get_decision(transaction_id: UUID) -> Optional[Dict[str, Any]]:
+    with get_engine().connect() as c:
+        row = c.execute(
+            text("SELECT transaction_id, created_at, trans_time, cc_num, amt, category, fraud_score, is_fraud_pred, "
+                 "threshold, reasons, model_version, shap, explanation FROM decisions WHERE transaction_id = :t"),
+            {"t": transaction_id}).mappings().first()
+    return dict(row) if row else None
+
+
+def save_explanation(transaction_id: UUID, explanation: Any) -> None:
+    with get_engine().begin() as c:
+        c.execute(text("UPDATE decisions SET explanation = CAST(:e AS jsonb) WHERE transaction_id = :t"),
+                  {"t": transaction_id, "e": _json(explanation)})
+
+
+def latest_decision_id(blocked_only: bool) -> Optional[str]:
+    with get_engine().connect() as c:
+        row = c.execute(text("SELECT transaction_id FROM decisions " + ("WHERE is_fraud_pred " if blocked_only else "") +
+                             "ORDER BY created_at DESC LIMIT 1")).first()
+    return str(row[0]) if row else None
 
 
 def upsert_label(transaction_id: UUID, is_fraud: bool, request_id: UUID) -> bool:

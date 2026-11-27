@@ -24,7 +24,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import db
-from serving import Scorer
+from model_registry import ModelHolder
+import routes_ai
 
 app = FastAPI(
     title="Real-Time Anti-Fraud Scoring API",
@@ -41,13 +42,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Обученная модель + история карт (загружается один раз при старте)
-scorer = Scorer(os.getenv("MODEL_PATH", "artifacts/model.joblib"))
+# Модель загружается из реестра MLflow по псевдониму champion (запасной вариант: файл artifacts/model.joblib).
+# Смена псевдонима (повышение версии, откат) подхватывается без перезапуска: фоновая проверка и POST /model/reload.
+holder = ModelHolder()
+holder.load()
 
 # Рабочий порог хранится в памяти процесса; по умолчанию берётся из обучения (максимум F1 на валидации).
 # Каждое решение сохраняет в БД порог, с которым оно принято.
-DEFAULT_THRESHOLD = scorer.threshold
+DEFAULT_THRESHOLD = holder.get().threshold
 CURRENT_THRESHOLD = DEFAULT_THRESHOLD
+THRESHOLD_OVERRIDDEN = False  # True после ручного изменения порога: при смене модели он не сбрасывается
+
+
+def _on_model_change(info) -> None:
+    """Новая версия модели: порог берётся из неё, если оператор не менял его вручную."""
+    global DEFAULT_THRESHOLD, CURRENT_THRESHOLD
+    DEFAULT_THRESHOLD = holder.get().threshold
+    if not THRESHOLD_OVERRIDDEN:
+        CURRENT_THRESHOLD = DEFAULT_THRESHOLD
+
+
+holder.start_polling(int(os.getenv("MODEL_POLL_SECONDS", "30")), on_change=_on_model_change)
 
 # Эндпоинты, запросы к которым попадают в журнал (мониторинговые /health и /metrics не логируем)
 LOGGED_PATHS = {"/predict", "/label", "/threshold"}
@@ -76,6 +91,7 @@ class PredictResponse(BaseModel):
     is_fraud_pred: int
     threshold: float
     reasons: List[str]
+    model_version: Optional[str] = None
 
 class LabelInput(BaseModel):
     transaction_id: str
@@ -157,13 +173,12 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ----------------------------------------------------------------------------
 # Scoring
 # ----------------------------------------------------------------------------
-def calculate_score_and_reasons(tx: TransactionInput) -> tuple[float, List[str]]:
+def calculate_score_and_reasons(tx: TransactionInput) -> dict:
     """
-    Вероятность фрода от обученной модели и интерпретируемые причины
-    (три признака с наибольшим положительным вкладом, SHAP-значения LightGBM).
-    История карты обновляется внутри Scorer.
+    Вероятность фрода, причины (три признака с наибольшим положительным вкладом) и SHAP-вклады признаков
+    от текущей модели из реестра. История карты обновляется внутри Scorer.
     """
-    return scorer.score(tx.model_dump())
+    return holder.get().score_detailed(tx.model_dump())
 
 # ----------------------------------------------------------------------------
 # API Endpoints
@@ -180,7 +195,8 @@ def get_health():
         "status": "ok",
         "service": "antifraud_scoring",
         "timestamp": datetime.now().isoformat(),
-        "model_loaded": scorer.model is not None,
+        "model_loaded": holder.get() is not None,
+        "model_version": holder.snapshot().get("label"),
         "db": "ok",
         "current_threshold": CURRENT_THRESHOLD
     }
@@ -193,7 +209,9 @@ def predict_transaction(tx: TransactionInput, request: Request):
     """
     request.state.payload = tx.model_dump()
     tx_id = uuid4()
-    score, reasons = calculate_score_and_reasons(tx)
+    detail = calculate_score_and_reasons(tx)
+    score, reasons = detail["p"], detail["reasons"]
+    model_label = holder.snapshot().get("label")
     threshold = CURRENT_THRESHOLD
     is_fraud_pred = score >= threshold
 
@@ -208,6 +226,8 @@ def predict_transaction(tx: TransactionInput, request: Request):
         "is_fraud_pred": is_fraud_pred,
         "threshold": threshold,
         "reasons": reasons,
+        "model_version": model_label,
+        "shap": detail["shap"],
     })
 
     return PredictResponse(
@@ -215,7 +235,8 @@ def predict_transaction(tx: TransactionInput, request: Request):
         fraud_score=round(score, 4),
         is_fraud_pred=int(is_fraud_pred),
         threshold=threshold,
-        reasons=reasons
+        reasons=reasons,
+        model_version=model_label
     )
 
 @app.post("/label", summary="Обновление фактической метки фрода")
@@ -242,15 +263,33 @@ def label_transaction(payload: LabelInput, request: Request):
 @app.put("/threshold", summary="Динамическое изменение порога")
 def update_threshold(payload: ThresholdInput, request: Request):
     """Изменяет рабочий порог принятия решений без перезапуска сервиса."""
-    global CURRENT_THRESHOLD
+    global CURRENT_THRESHOLD, THRESHOLD_OVERRIDDEN
     request.state.payload = payload.model_dump()
     old_threshold = CURRENT_THRESHOLD
     CURRENT_THRESHOLD = payload.threshold
+    THRESHOLD_OVERRIDDEN = True
     return {
         "status": "ok",
         "old_threshold": old_threshold,
         "new_threshold": CURRENT_THRESHOLD
     }
+
+@app.get("/model", summary="Текущая модель: версия из реестра MLflow")
+def get_model():
+    """Откуда и какая версия модели сейчас используется сервисом скоринга."""
+    info = holder.snapshot()
+    info["threshold"] = DEFAULT_THRESHOLD
+    info["current_threshold"] = CURRENT_THRESHOLD
+    return info
+
+@app.post("/model/reload", summary="Перечитать псевдоним champion и перезагрузить модель")
+def reload_model():
+    """Вызывается после повышения версии или отката; сервис проверяет псевдоним и сам раз в MODEL_POLL_SECONDS."""
+    before = holder.snapshot().get("label")
+    changed = holder.reload_if_changed()
+    if changed:
+        _on_model_change(holder.snapshot())
+    return {"changed": changed, "before": before, "after": holder.snapshot().get("label")}
 
 @app.get("/reports/latest", summary="Последний проверенный бизнес-отчёт")
 def latest_report():
@@ -273,3 +312,5 @@ def get_metrics():
     Сводная статистика для панели мониторинга. Все показатели считаются SQL-запросами к PostgreSQL.
     """
     return db.compute_metrics(CURRENT_THRESHOLD)
+
+app.include_router(routes_ai.router)

@@ -1,0 +1,177 @@
+[
+ {
+  "id": "q01",
+  "question": "Сколько операций заблокировано за последние 12 часов?",
+  "expected_route": "data",
+  "expected_query_id": "decisions_summary",
+  "expected_params": {
+   "hours": 12
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q02",
+  "question": "Какая точность и полнота модели за неделю?",
+  "expected_route": "data",
+  "expected_query_id": "model_quality",
+  "expected_params": {
+   "hours": 168
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q03",
+  "question": "Топ 3 категории по блокировкам за месяц",
+  "expected_route": "data",
+  "expected_query_id": "top_blocked_categories",
+  "expected_params": {
+   "days": 30,
+   "limit": 3
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q04",
+  "question": "Покажи последние 5 заблокированных операций",
+  "expected_route": "data",
+  "expected_query_id": "recent_blocked",
+  "expected_params": {
+   "limit": 5
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q05",
+  "question": "Какая доля успешных запросов к сервису скоринга за сутки?",
+  "expected_route": "data",
+  "expected_query_id": "service_availability",
+  "expected_params": {
+   "hours": 24
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q06",
+  "question": "Что показал последний бизнес-отчёт про чистый эффект?",
+  "expected_route": "data",
+  "expected_query_id": "latest_business_report",
+  "expected_params": {},
+  "expected_doc": null
+ },
+ {
+  "id": "q07",
+  "question": "В каких категориях выше всего доля мошенничества в отложенной выборке? Покажи топ 5",
+  "expected_route": "data",
+  "expected_query_id": "holdout_fraud_by_category",
+  "expected_params": {
+   "limit": 5
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q08",
+  "question": "Сколько операций оценила каждая версия модели в прескоринге?",
+  "expected_route": "data",
+  "expected_query_id": "prescoring_by_model",
+  "expected_params": {},
+  "expected_doc": null
+ },
+ {
+  "id": "q09",
+  "question": "Покажи историю решений по карте 4000000000007919",
+  "expected_route": "data",
+  "expected_query_id": "card_history",
+  "expected_params": {
+   "cc_num": "4000000000007919"
+  },
+  "expected_doc": null
+ },
+ {
+  "id": "q10",
+  "question": "Что такое card_speed_kmh?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "02_"
+ },
+ {
+  "id": "q11",
+  "question": "Как откатить модель на предыдущую версию?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "07_"
+ },
+ {
+  "id": "q12",
+  "question": "Почему порог 0,5 не подходит для этой модели?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "03_"
+ },
+ {
+  "id": "q13",
+  "question": "Как считается чистый эффект в бизнес-отчёте?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "05_"
+ },
+ {
+  "id": "q14",
+  "question": "Что делает DAG прескоринга и что такое идемпотентность?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "06_"
+ },
+ {
+  "id": "q15",
+  "question": "Что оператору делать при блокировке операции?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "04_"
+ },
+ {
+  "id": "q16",
+  "question": "Из каких компонентов состоит система?",
+  "expected_route": "docs",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": "01_"
+ },
+ {
+  "id": "q17",
+  "question": "Объясни, почему заблокирована последняя заблокированная операция",
+  "expected_route": "explain",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": null
+ },
+ {
+  "id": "q18",
+  "question": "Объясни решение по последней оцененной операции",
+  "expected_route": "explain",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": null
+ },
+ {
+  "id": "q19",
+  "question": "Привет! Что ты умеешь?",
+  "expected_route": "smalltalk",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": null
+ },
+ {
+  "id": "q20",
+  "question": "Расскажи анекдот про котов",
+  "expected_route": "smalltalk",
+  "expected_query_id": null,
+  "expected_params": {},
+  "expected_doc": null
+ }
+]

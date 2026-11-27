@@ -5,6 +5,7 @@ Course: Feature Engineering - Project 3 "Real-time Anti-fraud"
 
 import os
 import time
+import uuid
 import requests
 import pandas as pd
 import numpy as np
@@ -74,7 +75,7 @@ else:
 st.sidebar.header("⚙️ Панель управления")
 mode = st.sidebar.radio(
     "Выберите режим работы:",
-    ["1. Ввод одиночной операции", "2. Отложенная выборка (Holdout)", "3. Серия операций (Replay)"]
+    ["1. Ввод одиночной операции", "2. Отложенная выборка (Holdout)", "3. Серия операций (Replay)", "4. Ассистент (чат)"]
 )
 
 # ----------------------------------------------------------------------------
@@ -120,6 +121,7 @@ if mode == "1. Ввод одиночной операции":
             res = requests.post(f"{API_URL}/predict", json=payload)
             if res.status_code == 200:
                 data = res.json()
+                st.session_state["last_tx_id"] = data["transaction_id"]
                 st.markdown("---")
                 st.subheader("Результат скоринга:")
                 
@@ -167,6 +169,7 @@ elif mode == "2. Отложенная выборка (Holdout)":
         if res.status_code == 200:
             data = res.json()
             tx_id = data["transaction_id"]
+            st.session_state["last_tx_id"] = tx_id
             pred = data["is_fraud_pred"]
             score = data["fraud_score"]
 
@@ -219,6 +222,7 @@ elif mode == "3. Серия операций (Replay)":
             if r_pred.status_code == 200:
                 p_data = r_pred.json()
                 tx_id = p_data["transaction_id"]
+                st.session_state["last_tx_id"] = tx_id
                 pred = p_data["is_fraud_pred"]
                 
                 # 2. Label
@@ -239,3 +243,114 @@ elif mode == "3. Серия операций (Replay)":
 
         st.success(f"✅ Серия из {n_ops} операций успешно отправлена в сервис!")
         st.dataframe(pd.DataFrame(results_list), height=300)
+
+# ----------------------------------------------------------------------------
+# Mode 4: Ассистент (чат): маршрутизатор -> данные / база знаний / объяснение
+# ----------------------------------------------------------------------------
+elif mode.startswith("4."):
+    st.subheader("💬 Ассистент оператора")
+    st.caption("Вопросы по данным, по устройству системы и по причинам решений. Ассистент сам выбирает источник ответа и показывает его.")
+    if "assistant_session" not in st.session_state:
+        st.session_state["assistant_session"] = str(uuid.uuid4())
+        st.session_state["chat"] = []
+    answer_mode = st.sidebar.radio("Текст ответов", ["llm", "template"], format_func=lambda x: "пишет языковая модель" if x == "llm" else "по шаблону (быстро)")
+    st.sidebar.markdown("**Примеры вопросов**")
+    examples = ["Сколько операций заблокировано за последние 12 часов?", "Какая точность и полнота модели за сутки?",
+                "Топ 3 категории по блокировкам за неделю", "Покажи последние 5 заблокированных операций",
+                "Что такое card_speed_kmh?", "Как откатить модель на предыдущую версию?",
+                "Объясни, почему заблокирована последняя заблокированная операция"]
+    for ex in examples:
+        if st.sidebar.button(ex, key="ex_" + ex):
+            st.session_state["pending_q"] = ex
+    if st.sidebar.button("🧹 Новый диалог"):
+        st.session_state["assistant_session"] = str(uuid.uuid4())
+        st.session_state["chat"] = []
+        st.rerun()
+
+    def render_assistant(m):
+        st.markdown(m["answer"])
+        flag = "✅ числа проверены" if m.get("verified") else "⚠️ не проверено"
+        st.caption(f"маршрут: {m['route']} ({m['router_source']}) · запрос: {m.get('query_id') or '-'} · параметры: {m.get('params')} · "
+                   f"текст: {m['answer_source']} · {flag} · {m['latency_ms']:.0f} мс")
+        if m.get("data") and m["data"].get("rows"):
+            with st.expander("Данные запроса: " + m["data"]["title"]):
+                st.dataframe(pd.DataFrame(m["data"]["rows"]).rename(columns=m["data"]["labels"]), hide_index=True)
+        if m.get("sources"):
+            with st.expander("Источники из базы знаний"):
+                for src in m["sources"]:
+                    st.write(f"• {src['doc']} / {src.get('section') or 'начало'} (близость {src['similarity']:.2f})")
+        if m.get("explanation") and m["explanation"].get("features"):
+            with st.expander("Вклады признаков (SHAP)"):
+                st.dataframe(pd.DataFrame(m["explanation"]["features"])[["title", "value_text", "shap", "direction"]], hide_index=True)
+
+    for m in st.session_state["chat"]:
+        with st.chat_message("user"):
+            st.write(m["question"])
+        with st.chat_message("assistant"):
+            render_assistant(m)
+
+    q = st.chat_input("Задайте вопрос...") or st.session_state.pop("pending_q", None)
+    if q:
+        with st.chat_message("user"):
+            st.write(q)
+        with st.chat_message("assistant"):
+            with st.spinner("Думаю..."):
+                try:
+                    r = requests.post(f"{API_URL}/assistant", json={"question": q, "session_id": st.session_state["assistant_session"],
+                                                                    "answer_mode": answer_mode}, timeout=900)
+                    m = r.json() if r.status_code == 200 else None
+                    if m is None:
+                        st.error(f"Ошибка сервера: {r.status_code} {r.text[:200]}")
+                except Exception as exc:
+                    m = None
+                    st.error(f"Сервис недоступен: {exc}")
+            if m:
+                render_assistant(m)
+                st.session_state["chat"].append(m)
+
+
+# ----------------------------------------------------------------------------
+# Объяснение последнего решения: SHAP + словарь признаков + текст языковой модели (маршрут /explain)
+# ----------------------------------------------------------------------------
+def explain_panel():
+    tx_id = st.session_state.get("last_tx_id")
+    if not tx_id:
+        return
+    st.markdown("---")
+    st.subheader("🔎 Объяснение решения")
+    st.caption(f"Последняя оценённая операция: {tx_id}")
+    refresh = st.checkbox("Сформировать заново (не брать готовое)", value=False)
+    if st.button("Объяснить решение", key="explain_btn"):
+        with st.spinner("Формирую объяснение (языковая модель может думать до минуты)..."):
+            try:
+                r = requests.post(f"{API_URL}/explain", json={"transaction_id": tx_id, "refresh": refresh}, timeout=600)
+                if r.status_code == 200:
+                    st.session_state["explain_result"] = r.json()
+                else:
+                    st.error(f"Ошибка: {r.status_code} {r.text[:200]}")
+            except Exception as exc:
+                st.error(f"Сервис недоступен: {exc}")
+    res = st.session_state.get("explain_result")
+    if not res or res.get("transaction_id") != tx_id:
+        return
+    head = "🚨 блокировка" if res["decision"] == "block" else "✅ пропуск"
+    st.markdown(f"**Решение:** {head} · вероятность {res['score'] * 100:.1f}% · порог {res['threshold'] * 100:.1f}% · модель {res.get('model_version')}")
+    st.info(res["text"])
+    src = {"llm": "языковая модель, числа проверены", "template_fallback": "шаблон: языковая модель не прошла проверку чисел",
+           "unavailable": "нет данных SHAP"}.get(res.get("source"), res.get("source"))
+    st.caption(f"Источник текста: {src}" + (" · из кэша" if res.get("cached") else ""))
+    feats = res.get("features") or []
+    if feats:
+        df = pd.DataFrame(feats)
+        st.markdown("**Вклад признаков (SHAP, log-odds: плюс повышает риск, минус снижает)**")
+        st.bar_chart(df.set_index("title")[["shap"]])
+        st.dataframe(df[["title", "value_text", "shap", "direction", "description"]].rename(columns={
+            "title": "Признак", "value_text": "Значение", "shap": "Вклад", "direction": "Влияние", "description": "Что это"}),
+            hide_index=True, width="stretch")
+    if res.get("verification"):
+        with st.expander("Проверка чисел в тексте"):
+            st.json(res["verification"])
+
+
+if not mode.startswith("4."):
+    explain_panel()

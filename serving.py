@@ -96,16 +96,24 @@ def build_card_state(df):
     return states
 
 
+TOP_SHAP = 12  # сколько признаков с наибольшим |вкладом| сохраняется в объяснении
+
+
 class Scorer:
-    def __init__(self, path="artifacts/model.joblib"):
-        a = joblib.load(path)
+    def __init__(self, path="artifacts/model.joblib", bundle=None):
+        a = bundle if bundle is not None else joblib.load(path)
         self.model, self.cols = a["model"], a["columns"]
         self.pats, self.items_cols = a["fp_patterns"], a["items_columns"]
         self.medians, self.threshold = a["medians"], float(a["threshold"])
         self.cards = a["card_state"]
         self.lock = threading.Lock()  # FastAPI выполняет sync-эндпоинты в потоках
 
-    def score(self, tx: dict):
+    @classmethod
+    def from_bundle(cls, bundle):
+        return cls(bundle=bundle)
+
+    def score_detailed(self, tx: dict) -> dict:
+        """Скор, причины и SHAP-вклады (TreeSHAP LightGBM, в единицах log-odds)."""
         row = pd.DataFrame([tx])
         ts = pd.Timestamp(tx["trans_date_trans_time"])
         t, hour = (ts - EPOCH).total_seconds(), ts.hour
@@ -128,7 +136,21 @@ class Scorer:
                  .reindex(columns=self.cols, fill_value=0.0).to_numpy(np.float32))
 
         p = float(self.model.predict_proba(x)[0, 1])
-        contrib = self.model.booster_.predict(x, pred_contrib=True)[0][:-1]  # SHAP-вклады признаков
-        top = [i for i in np.argsort(-contrib)[:3] if contrib[i] > 0]
-        reasons = [f"{self.cols[i]} = {x[0, i]:.3g} (вклад {contrib[i]:+.2f})" for i in top]
-        return p, reasons or ["Стандартный профиль операции (низкий риск)"]
+        contrib = self.model.booster_.predict(x, pred_contrib=True)[0]  # SHAP-вклады признаков + базовое значение
+        base_value, vals = float(contrib[-1]), contrib[:-1]
+        top = [i for i in np.argsort(-vals)[:3] if vals[i] > 0]
+        reasons = [f"{self.cols[i]} = {x[0, i]:.3g} (вклад {vals[i]:+.2f})" for i in top]
+
+        order = np.argsort(-np.abs(vals))[:TOP_SHAP]
+        shap_top = [{"feature": self.cols[i], "value": float(x[0, i]), "shap": float(vals[i])} for i in order]
+        other = float(vals.sum() - sum(c["shap"] for c in shap_top))
+        return {
+            "p": p,
+            "reasons": reasons or ["Стандартный профиль операции (низкий риск)"],
+            "shap": {"base_value": base_value, "logit": base_value + float(vals.sum()), "contributions": shap_top,
+                     "other_shap": other, "other_count": int(len(vals) - len(order))},
+        }
+
+    def score(self, tx: dict):
+        d = self.score_detailed(tx)
+        return d["p"], d["reasons"]

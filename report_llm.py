@@ -57,11 +57,14 @@ def wait_ready(model: str = OLLAMA_MODEL, timeout_s: int = 2700, poll_s: int = 1
     raise TimeoutError(f"Ollama не готов за {timeout_s} с: {last}")
 
 
-def chat(messages: List[dict], model: str = OLLAMA_MODEL, seed: int = 7, timeout: int = 900) -> str:
-    out = _request("/api/chat", {
-        "model": model, "messages": messages, "stream": False,
-        "options": {"temperature": 0.0, "seed": seed, "num_predict": 700, "num_ctx": 4096},
-    }, timeout=timeout)
+def chat(messages: List[dict], model: str = OLLAMA_MODEL, seed: int = 7, timeout: int = 900,
+         num_predict: int = 700, fmt: Optional[dict] = None) -> str:
+    """fmt: JSON-схема для структурированного вывода Ollama (поле format)."""
+    payload = {"model": model, "messages": messages, "stream": False,
+               "options": {"temperature": 0.0, "seed": seed, "num_predict": num_predict, "num_ctx": 4096}}
+    if fmt is not None:
+        payload["format"] = fmt
+    out = _request("/api/chat", payload, timeout=timeout)
     return out["message"]["content"].strip()
 
 
